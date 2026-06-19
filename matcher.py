@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 import re
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import quote, unquote, unquote_to_bytes
 
 
 MAX_PERCENT_DECODE_PASSES = 16
@@ -78,10 +78,61 @@ class UnsafePathSegment(_SegmentChecks):
 Segment = PathSegment | UnsafePathSegment
 
 
+@dataclass(frozen=True)
+class Capture:
+    segments: tuple[PathSegment, ...]
+    encode: str = "path_segment"
+
+    def __post_init__(self) -> None:
+        if self.encode != "path_segment":
+            raise ValueError('capture encode must be "path_segment"')
+        if not self.segments:
+            raise ValueError("capture must contain at least one segment")
+        for segment_ in self.segments:
+            if type(segment_) is not PathSegment:
+                raise TypeError("captures require PathSegment values")
+
+    @property
+    def value(self) -> str:
+        return "/".join(segment_.value for segment_ in self.segments)
+
+    @property
+    def encoded(self) -> str:
+        return quote(self.value, safe="")
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    matched: bool
+    captures: dict[str, Capture]
+
+
+@dataclass(frozen=True)
+class _MatchState:
+    position: int
+    captures: tuple[tuple[str, Capture], ...] = ()
+
+    def advance(self, position: int) -> "_MatchState":
+        return _MatchState(position, self.captures)
+
+    def add_capture(self, name: str, capture: Capture, position: int) -> "_MatchState":
+        if name in self.capture_map():
+            raise ValueError(f"duplicate capture name {name!r}")
+        return _MatchState(position, (*self.captures, (name, capture)))
+
+    def capture_map(self) -> dict[str, Capture]:
+        return dict(self.captures)
+
+
 class Expression:
     mode: str
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
+        return {state.position for state in self.match_states(segments, _MatchState(start))}
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
         raise NotImplementedError
 
     def __or__(self, other: object) -> "Expression":
@@ -102,13 +153,18 @@ class Literal(Expression):
             _require_safe_segment_value(self.value)
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
-        if start >= len(segments):
-            return set()
-        if type(segments[start]) is not _segment_type(self.mode):
-            return set()
-        if segments[start].value == self.value:
-            return {start + 1}
-        return set()
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        if state.position >= len(segments):
+            return ()
+        if type(segments[state.position]) is not _segment_type(self.mode):
+            return ()
+        if segments[state.position].value == self.value:
+            return (state.advance(state.position + 1),)
+        return ()
 
     def __repr__(self) -> str:
         name = "segment" if self.mode == _SAFE else "unsafe_segment"
@@ -123,11 +179,16 @@ class AnySegment(Expression):
         _require_mode(self.mode)
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
-        if start >= len(segments):
-            return set()
-        if type(segments[start]) is not _segment_type(self.mode):
-            return set()
-        return {start + 1}
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        if state.position >= len(segments):
+            return ()
+        if type(segments[state.position]) is not _segment_type(self.mode):
+            return ()
+        return (state.advance(state.position + 1),)
 
     def __repr__(self) -> str:
         return "any_segment()" if self.mode == _SAFE else "unsafe_any_segment()"
@@ -141,17 +202,23 @@ class SequenceExpression(Expression):
     def __post_init__(self) -> None:
         _require_mode(self.mode)
         _require_expression_modes(self.parts, self.mode)
+        _require_unique_capture_names(self.parts)
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
-        positions = {start}
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        states = (state,)
         for part in self.parts:
-            next_positions: set[int] = set()
-            for position in positions:
-                next_positions.update(part.match(segments, position))
-            positions = next_positions
-            if not positions:
+            next_states: list[_MatchState] = []
+            for current in states:
+                next_states.extend(part.match_states(segments, current))
+            states = tuple(next_states)
+            if not states:
                 break
-        return positions
+        return states
 
     def __repr__(self) -> str:
         name = "tree" if self.mode == _SAFE else "unsafe_tree"
@@ -166,12 +233,18 @@ class Choice(Expression):
     def __post_init__(self) -> None:
         _require_mode(self.mode)
         _require_expression_modes(self.alternatives, self.mode)
+        _require_unique_capture_names(self.alternatives)
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
-        positions: set[int] = set()
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        states: list[_MatchState] = []
         for alternative in self.alternatives:
-            positions.update(alternative.match(segments, start))
-        return positions
+            states.extend(alternative.match_states(segments, state))
+        return tuple(states)
 
     def __or__(self, other: object) -> Expression:
         return Choice((*self.alternatives, _coerce_expression(other, mode=self.mode)), mode=self.mode)
@@ -188,16 +261,23 @@ class Subtree(Expression):
     def __post_init__(self) -> None:
         _require_mode(self.mode)
         _require_expression_modes(self.exclusions, self.mode)
+        if _capture_names(self.exclusions):
+            raise TypeError("subtree exclusions cannot capture")
 
     def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
-        positions = {start}
-        for end in range(start + 1, len(segments) + 1):
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        states = [state]
+        for end in range(state.position + 1, len(segments) + 1):
             if type(segments[end - 1]) is not _segment_type(self.mode):
                 break
-            consumed = segments[start:end]
+            consumed = segments[state.position:end]
             if not self._is_excluded(consumed):
-                positions.add(end)
-        return positions
+                states.append(state.advance(end))
+        return tuple(states)
 
     def __sub__(self, other: object) -> "Subtree":
         return Subtree((*self.exclusions, _coerce_expression(other, mode=self.mode)), mode=self.mode)
@@ -213,6 +293,45 @@ class Subtree(Expression):
             return name
         exclusions = " - ".join(repr(exclusion) for exclusion in self.exclusions)
         return f"{name} - {exclusions}"
+
+
+@dataclass(frozen=True)
+class CaptureSubtree(Expression):
+    name: str
+    encode: str = "path_segment"
+    mode: str = _SAFE
+
+    def __post_init__(self) -> None:
+        _require_mode(self.mode)
+        if self.mode != _SAFE:
+            raise ValueError("capture_subtree only supports safe PathSegment paths")
+        if not self.name:
+            raise ValueError("capture name must not be empty")
+        if self.encode != "path_segment":
+            raise ValueError('capture encode must be "path_segment"')
+
+    def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        states: list[_MatchState] = []
+        for end in range(state.position + 1, len(segments) + 1):
+            if type(segments[end - 1]) is not PathSegment:
+                break
+            captured = segments[state.position:end]
+            states.append(
+                state.add_capture(
+                    self.name,
+                    Capture(captured, encode=self.encode),
+                    end,
+                )
+            )
+        return tuple(states)
+
+    def __repr__(self) -> str:
+        return f"capture_subtree({self.name!r}, encode={self.encode!r})"
 
 
 def segment(*values: object) -> Expression:
@@ -237,6 +356,10 @@ def subtree() -> Subtree:
 
 def unsafe_subtree() -> Subtree:
     return Subtree(mode=_UNSAFE)
+
+
+def capture_subtree(name: str, *, encode: str = "path_segment") -> CaptureSubtree:
+    return CaptureSubtree(name, encode=encode)
 
 
 def tree(*parts: object) -> Expression:
@@ -265,6 +388,12 @@ def match_path(expression: object, path: object) -> bool:
     opposite order, so a path first and expression second still works.
     """
 
+    return match(expression, path).matched
+
+
+def match(expression: object, path: object) -> MatchResult:
+    """Return match status and captures for a whole parsed path."""
+
     if isinstance(path, Expression) and not isinstance(expression, Expression):
         expression, path = path, expression
 
@@ -273,8 +402,11 @@ def match_path(expression: object, path: object) -> bool:
     else:
         path_expression = _coerce_expression(expression, mode=_SAFE)
     path_segments = _coerce_path(path, mode=path_expression.mode)
-    end_positions = path_expression.match(path_segments, 0)
-    return len(path_segments) in end_positions
+    states = path_expression.match_states(path_segments, _MatchState(0))
+    for state in states:
+        if state.position == len(path_segments):
+            return MatchResult(True, state.capture_map())
+    return MatchResult(False, {})
 
 
 def parse_path(path: object, *, percent_decoding: str = "none") -> tuple[PathSegment, ...]:
@@ -369,6 +501,23 @@ def explore() -> None:
     assert_true(match_path(expr, parse_path("files/private/passwords.txt")))
     assert_true(match_path(expr, parse_path("files/private%2Fpasswords.txt", percent_decoding="all")))
 
+    # GitLab-style project IDs are captured as safe logical segments, then
+    # serialized back into one URL path segment for backend use.
+    expr = tree(
+        segment("api"),
+        segment("v4"),
+        segment("projects"),
+        capture_subtree("project_id"),
+    )
+    result = match(expr, parse_path("/api/v4/projects/mygroup%2Fmyproject", percent_decoding="all"))
+    assert_true(result.matched)
+    assert result.captures["project_id"].segments == (
+        PathSegment("mygroup"),
+        PathSegment("myproject"),
+    )
+    assert result.captures["project_id"].value == "mygroup/myproject"
+    assert result.captures["project_id"].encoded == "mygroup%2Fmyproject"
+
     # Normalization is explicit and returns a safe PathSegment path when possible.
     expr = tree(segment("files"), subtree())
     normalized = normalize(unsafe_parse_path("/files/private/../passwords.txt"))
@@ -453,6 +602,26 @@ def _decode_all_percent_unsafe(path: str) -> str:
 def _reject_malformed_percent(path: str) -> None:
     if _MALFORMED_PERCENT.search(path):
         raise PathPolicyError("malformed percent encoding")
+
+
+def _capture_names(expressions: Iterable[Expression]) -> tuple[str, ...]:
+    names: list[str] = []
+    for expression in expressions:
+        if isinstance(expression, CaptureSubtree):
+            names.append(expression.name)
+        elif isinstance(expression, SequenceExpression):
+            names.extend(_capture_names(expression.parts))
+        elif isinstance(expression, Choice):
+            names.extend(_capture_names(expression.alternatives))
+        elif isinstance(expression, Subtree):
+            names.extend(_capture_names(expression.exclusions))
+    return tuple(names)
+
+
+def _require_unique_capture_names(expressions: Iterable[Expression]) -> None:
+    names = _capture_names(expressions)
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate capture name")
 
 
 def _matches_prefix(expression: Expression, segments: tuple[Segment, ...]) -> bool:
@@ -552,10 +721,13 @@ def _has_control_character(value: str) -> bool:
 
 __all__ = [
     "AnySegment",
+    "Capture",
+    "CaptureSubtree",
     "Choice",
     "Expression",
     "Literal",
     "MAX_PERCENT_DECODE_PASSES",
+    "MatchResult",
     "PathPolicyError",
     "PathSegment",
     "SequenceExpression",
@@ -564,7 +736,9 @@ __all__ = [
     "any_segment",
     "assert_false",
     "assert_true",
+    "capture_subtree",
     "explore",
+    "match",
     "match_path",
     "normalize",
     "parse_path",

@@ -1,11 +1,15 @@
 import unittest
 
 from matcher import (
+    Capture,
+    MatchResult,
     PathPolicyError,
     PathSegment,
     UnsafePathSegment,
     any_segment,
+    capture_subtree,
     explore,
+    match,
     match_path,
     normalize,
     parse_path,
@@ -100,6 +104,80 @@ class MatcherTests(unittest.TestCase):
 
         with self.assertRaises(PathPolicyError):
             parse_path("files/private%2Fpasswords.txt")
+
+    def test_match_returns_result_without_captures_for_plain_expression(self):
+        expr = tree(segment("files"), segment("private"), segment("passwords.txt"))
+        result = match(expr, parse_path("files/private/passwords.txt"))
+
+        self.assertEqual(result, MatchResult(True, {}))
+
+        result = match(expr, parse_path("files/private/other.txt"))
+        self.assertEqual(result, MatchResult(False, {}))
+
+    def test_capture_subtree_reencodes_gitlab_project_id(self):
+        expr = tree(
+            segment("api"),
+            segment("v4"),
+            segment("projects"),
+            capture_subtree("project_id"),
+        )
+        path = parse_path("/api/v4/projects/mygroup%2Fmyproject", percent_decoding="all")
+
+        result = match(expr, path)
+
+        self.assertTrue(result.matched)
+        self.assertEqual(
+            result.captures["project_id"],
+            Capture((PathSegment("mygroup"), PathSegment("myproject"))),
+        )
+        self.assertEqual(result.captures["project_id"].value, "mygroup/myproject")
+        self.assertEqual(result.captures["project_id"].encoded, "mygroup%2Fmyproject")
+        self.assertTrue(match_path(expr, path))
+
+    def test_capture_subtree_uses_safe_parse_rejections(self):
+        expr = tree(
+            segment("api"),
+            segment("v4"),
+            segment("projects"),
+            capture_subtree("project_id"),
+        )
+
+        for path in (
+            "/api/v4/projects/%2E%2E",
+            "/api/v4/projects/mygroup%2F..",
+            "/api/v4/projects/mygroup%00myproject",
+            "/api/v4/projects/mygroup%25myproject",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(PathPolicyError):
+                    parse_path(path, percent_decoding="all")
+
+        self.assertFalse(match_path(expr, parse_path("/api/v4/projects")))
+
+    def test_duplicate_capture_names_are_rejected(self):
+        with self.assertRaises(ValueError):
+            tree(capture_subtree("path"), capture_subtree("path"))
+
+        with self.assertRaises(ValueError):
+            capture_subtree("path") | capture_subtree("path")
+
+        with self.assertRaises(TypeError):
+            subtree() - capture_subtree("path")
+
+        with self.assertRaises(ValueError):
+            capture_subtree("")
+
+    def test_capture_subtree_rejects_unsafe_paths(self):
+        expr = tree(segment("files"), capture_subtree("rest"))
+
+        with self.assertRaises(TypeError):
+            match(expr, unsafe_parse_path("files/private"))
+
+    def test_capture_encoding_escapes_path_segment_reserved_chars(self):
+        capture = Capture((PathSegment("my group"), PathSegment("project+one")))
+
+        self.assertEqual(capture.value, "my group/project+one")
+        self.assertEqual(capture.encoded, "my%20group%2Fproject%2Bone")
 
     def test_safe_literals_cannot_name_unsafe_segments(self):
         for value in ("private%2Fpasswords.txt", ".", "..", "bad\x00name", ""):
