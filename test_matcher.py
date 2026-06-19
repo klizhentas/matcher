@@ -85,9 +85,9 @@ class MatcherTests(unittest.TestCase):
             (UnsafePathSegment("files"), UnsafePathSegment("private%2Fpasswords.txt")),
         )
 
-    def test_parse_path_can_decode_all_percent_encodings_to_tree_segments(self):
+    def test_parse_path_decodes_one_pass_percent_encodings_to_tree_segments(self):
         self.assertEqual(
-            parse_path("files/private%252Fpasswords.txt", percent_decoding="all"),
+            parse_path("files/private%2Fpasswords.txt", percent_decoding="all"),
             (
                 PathSegment("files"),
                 TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
@@ -103,6 +103,15 @@ class MatcherTests(unittest.TestCase):
 
         with self.assertRaises(PathPolicyError):
             parse_path("files/%FF", percent_decoding="all")
+
+        for path in (
+            "files/private%252Fpasswords.txt",
+            "files/%252E%252E",
+            "files/mygroup%252F..",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(PathPolicyError):
+                    parse_path(path, percent_decoding="all")
 
         with self.assertRaises(ValueError):
             parse_path("files/private", percent_decoding="once")

@@ -596,10 +596,12 @@ def explore() -> None:
         PathSegment("files"),
         TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
     )
-    assert parse_path("files/private%252Fpasswords.txt", percent_decoding="all") == (
-        PathSegment("files"),
-        TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
-    )
+    try:
+        parse_path("files/private%252Fpasswords.txt", percent_decoding="all")
+    except PathPolicyError:
+        pass
+    else:
+        raise AssertionError("safe parsing should reject nested percent encodings")
 
     # Unsafe values are rejected before they can become PathSegment values.
     try:
@@ -735,17 +737,15 @@ def _decode_path(path: str, *, percent_decoding: str, strict: bool) -> str:
 
 
 def _decode_all_percent_strict(path: str) -> str:
-    decoded = path
-    for _ in range(MAX_PERCENT_DECODE_PASSES):
-        _reject_malformed_percent(decoded)
-        if not _PERCENT_ENCODING.search(decoded):
-            return decoded
-        try:
-            decoded = unquote_to_bytes(decoded).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise PathPolicyError("percent decoding produced invalid UTF-8") from exc
-    if _PERCENT_ENCODING.search(decoded):
-        raise PathPolicyError("too many nested percent encodings")
+    _reject_malformed_percent(path)
+    if not _PERCENT_ENCODING.search(path):
+        return path
+    try:
+        decoded = unquote_to_bytes(path).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PathPolicyError("percent decoding produced invalid UTF-8") from exc
+    if "%" in decoded:
+        raise PathPolicyError("percent decoding left a percent character")
     return decoded
 
 
