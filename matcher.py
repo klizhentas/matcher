@@ -2,11 +2,13 @@
 
 Safety is represented by segment type:
 - PathSegment is always safe.
+- TreePathSegment preserves an original URL segment that decoded into multiple
+  safe path components.
 - UnsafePathSegment may contain encoded, traversal, or otherwise unusual values.
 
-Safe expressions only match PathSegment values. Unsafe expressions only match
-UnsafePathSegment values. This keeps exceptional matching policy visible at both
-the parser boundary and the expression boundary.
+Safe expressions match explicit safe segment shapes. Unsafe expressions only
+match UnsafePathSegment values. This keeps exceptional matching policy visible
+at both the parser boundary and the expression boundary.
 """
 
 from __future__ import annotations
@@ -68,6 +70,36 @@ class PathSegment(_SegmentChecks):
 
 
 @dataclass(frozen=True)
+class TreePathSegment(_SegmentChecks):
+    children: tuple[PathSegment, ...]
+
+    def __post_init__(self) -> None:
+        if not self.children:
+            raise PathPolicyError("tree path segment must contain at least one child")
+        for child in self.children:
+            if type(child) is not PathSegment:
+                raise TypeError("tree path segment children must be PathSegment values")
+
+    @property
+    def value(self) -> str:
+        return "/".join(child.value for child in self.children)
+
+    @property
+    def encoded(self) -> str:
+        return quote(self.value, safe="")
+
+    @property
+    def is_safe(self) -> bool:
+        return True
+
+    def __str__(self) -> str:
+        return self.value
+
+    def __repr__(self) -> str:
+        return f"TreePathSegment({self.children!r})"
+
+
+@dataclass(frozen=True)
 class UnsafePathSegment(_SegmentChecks):
     value: str
 
@@ -75,7 +107,7 @@ class UnsafePathSegment(_SegmentChecks):
         return f"UnsafePathSegment({self.value!r})"
 
 
-Segment = PathSegment | UnsafePathSegment
+Segment = PathSegment | TreePathSegment | UnsafePathSegment
 
 
 @dataclass(frozen=True)
@@ -172,6 +204,37 @@ class Literal(Expression):
 
 
 @dataclass(frozen=True)
+class TreeLiteral(Expression):
+    children: tuple[PathSegment, ...]
+    mode: str = _SAFE
+
+    def __post_init__(self) -> None:
+        _require_mode(self.mode)
+        if self.mode != _SAFE:
+            raise ValueError("tree_segment only supports safe paths")
+        TreePathSegment(self.children)
+
+    def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        if state.position >= len(segments):
+            return ()
+        current = segments[state.position]
+        if type(current) is not TreePathSegment:
+            return ()
+        if current.children == self.children:
+            return (state.advance(state.position + 1),)
+        return ()
+
+    def __repr__(self) -> str:
+        values = ", ".join(repr(child.value) for child in self.children)
+        return f"tree_segment({values})"
+
+
+@dataclass(frozen=True)
 class AnySegment(Expression):
     mode: str = _SAFE
 
@@ -247,7 +310,10 @@ class Choice(Expression):
         return tuple(states)
 
     def __or__(self, other: object) -> Expression:
-        return Choice((*self.alternatives, _coerce_expression(other, mode=self.mode)), mode=self.mode)
+        return Choice(
+            (*self.alternatives, _coerce_expression(other, mode=self.mode)),
+            mode=self.mode,
+        )
 
     def __repr__(self) -> str:
         return " | ".join(repr(alternative) for alternative in self.alternatives)
@@ -280,7 +346,10 @@ class Subtree(Expression):
         return tuple(states)
 
     def __sub__(self, other: object) -> "Subtree":
-        return Subtree((*self.exclusions, _coerce_expression(other, mode=self.mode)), mode=self.mode)
+        return Subtree(
+            (*self.exclusions, _coerce_expression(other, mode=self.mode)),
+            mode=self.mode,
+        )
 
     def _is_excluded(self, consumed: tuple[Segment, ...]) -> bool:
         if not consumed:
@@ -334,8 +403,50 @@ class CaptureSubtree(Expression):
         return f"capture_subtree({self.name!r}, encode={self.encode!r})"
 
 
+@dataclass(frozen=True)
+class CaptureTreeSegment(Expression):
+    name: str
+    encode: str = "path_segment"
+    mode: str = _SAFE
+
+    def __post_init__(self) -> None:
+        _require_mode(self.mode)
+        if self.mode != _SAFE:
+            raise ValueError("capture_tree_segment only supports safe paths")
+        if not self.name:
+            raise ValueError("capture name must not be empty")
+        if self.encode != "path_segment":
+            raise ValueError('capture encode must be "path_segment"')
+
+    def match(self, segments: tuple[Segment, ...], start: int) -> set[int]:
+        return super().match(segments, start)
+
+    def match_states(
+        self, segments: tuple[Segment, ...], state: _MatchState
+    ) -> tuple[_MatchState, ...]:
+        if state.position >= len(segments):
+            return ()
+        current = segments[state.position]
+        if type(current) is not TreePathSegment:
+            return ()
+        return (
+            state.add_capture(
+                self.name,
+                Capture(current.children, encode=self.encode),
+                state.position + 1,
+            ),
+        )
+
+    def __repr__(self) -> str:
+        return f"capture_tree_segment({self.name!r}, encode={self.encode!r})"
+
+
 def segment(*values: object) -> Expression:
     return _segment(values, mode=_SAFE)
+
+
+def tree_segment(*values: object) -> Expression:
+    return TreeLiteral(_tree_segment_children(values))
 
 
 def unsafe_segment(*values: object) -> Expression:
@@ -362,6 +473,10 @@ def capture_subtree(name: str, *, encode: str = "path_segment") -> CaptureSubtre
     return CaptureSubtree(name, encode=encode)
 
 
+def capture_tree_segment(name: str, *, encode: str = "path_segment") -> CaptureTreeSegment:
+    return CaptureTreeSegment(name, encode=encode)
+
+
 def tree(*parts: object) -> Expression:
     return _tree(parts, mode=_SAFE)
 
@@ -371,7 +486,9 @@ def unsafe_tree(*parts: object) -> Expression:
 
 
 def tree_expression(segments: object) -> Expression:
-    return tree(*(segment(segment_.value) for segment_ in _coerce_path(segments, mode=_SAFE)))
+    return tree(
+        *(_expression_for_segment(segment_) for segment_ in _coerce_path(segments, mode=_SAFE))
+    )
 
 
 def unsafe_tree_expression(segments: object) -> Expression:
@@ -409,11 +526,16 @@ def match(expression: object, path: object) -> MatchResult:
     return MatchResult(False, {})
 
 
-def parse_path(path: object, *, percent_decoding: str = "none") -> tuple[PathSegment, ...]:
+def parse_path(
+    path: object, *, percent_decoding: str = "none"
+) -> tuple[PathSegment | TreePathSegment, ...]:
     if not isinstance(path, str):
         return _coerce_path(path, mode=_SAFE)
-    decoded = _decode_path(path, percent_decoding=percent_decoding, strict=True)
-    return tuple(PathSegment(part) for part in decoded.split("/") if part)
+    return tuple(
+        _parse_safe_raw_segment(part, percent_decoding=percent_decoding)
+        for part in path.split("/")
+        if part
+    )
 
 
 def unsafe_parse_path(
@@ -435,7 +557,7 @@ def unsafe_urldecode(path: str, times: int = 1) -> str:
     return decoded
 
 
-def normalize(path: object) -> tuple[PathSegment, ...]:
+def normalize(path: object) -> tuple[PathSegment | TreePathSegment, ...]:
     normalized: list[Segment] = []
     for part in _coerce_any_path(path):
         if part.value == ".":
@@ -448,7 +570,7 @@ def normalize(path: object) -> tuple[PathSegment, ...]:
             continue
         normalized.append(part)
 
-    return tuple(PathSegment(part.value) for part in normalized)
+    return tuple(_normalize_segment(part) for part in normalized)
 
 
 def assert_true(value: object) -> None:
@@ -472,13 +594,11 @@ def explore() -> None:
     )
     assert parse_path("files/private%2Fpasswords.txt", percent_decoding="all") == (
         PathSegment("files"),
-        PathSegment("private"),
-        PathSegment("passwords.txt"),
+        TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
     )
     assert parse_path("files/private%252Fpasswords.txt", percent_decoding="all") == (
         PathSegment("files"),
-        PathSegment("private"),
-        PathSegment("passwords.txt"),
+        TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
     )
 
     # Unsafe values are rejected before they can become PathSegment values.
@@ -499,17 +619,27 @@ def explore() -> None:
     # Safe expressions require PathSegment paths.
     expr = tree(segment("files"), segment("private"), segment("passwords.txt"))
     assert_true(match_path(expr, parse_path("files/private/passwords.txt")))
-    assert_true(match_path(expr, parse_path("files/private%2Fpasswords.txt", percent_decoding="all")))
+    assert_false(
+        match_path(expr, parse_path("files/private%2Fpasswords.txt", percent_decoding="all"))
+    )
 
-    # GitLab-style project IDs are captured as safe logical segments, then
+    expr = tree(segment("files"), tree_segment("private", "passwords.txt"))
+    assert_true(
+        match_path(expr, parse_path("files/private%2Fpasswords.txt", percent_decoding="all"))
+    )
+
+    # GitLab-style project IDs are captured as one decoded tree segment, then
     # serialized back into one URL path segment for backend use.
     expr = tree(
         segment("api"),
         segment("v4"),
         segment("projects"),
-        capture_subtree("project_id"),
+        capture_tree_segment("project_id"),
     )
-    result = match(expr, parse_path("/api/v4/projects/mygroup%2Fmyproject", percent_decoding="all"))
+    result = match(
+        expr,
+        parse_path("/api/v4/projects/mygroup%2Fmyproject", percent_decoding="all"),
+    )
     assert_true(result.matched)
     assert result.captures["project_id"].segments == (
         PathSegment("mygroup"),
@@ -555,14 +685,43 @@ def explore() -> None:
 def _segment(values: tuple[object, ...], *, mode: str) -> Expression:
     if not values:
         raise ValueError("segment() needs at least one value")
-    literals = tuple(Literal(_coerce_literal_value(value, mode=mode), mode=mode) for value in values)
+    literals = tuple(
+        Literal(_coerce_literal_value(value, mode=mode), mode=mode) for value in values
+    )
     if len(literals) == 1:
         return literals[0]
     return SequenceExpression(literals, mode=mode)
 
 
 def _tree(parts: Iterable[object], *, mode: str) -> Expression:
-    return SequenceExpression(tuple(_coerce_expression(part, mode=mode) for part in parts), mode=mode)
+    return SequenceExpression(
+        tuple(_coerce_expression(part, mode=mode) for part in parts),
+        mode=mode,
+    )
+
+
+def _tree_segment_children(values: tuple[object, ...]) -> tuple[PathSegment, ...]:
+    if not values:
+        raise ValueError("tree_segment() needs at least one value")
+    if len(values) == 1 and type(values[0]) is TreePathSegment:
+        return values[0].children
+    children: list[PathSegment] = []
+    for value in values:
+        if isinstance(value, UnsafePathSegment):
+            raise TypeError("tree_segment children must be safe PathSegment values")
+        if isinstance(value, TreePathSegment):
+            raise TypeError("nested TreePathSegment values are not supported")
+        children.append(value if type(value) is PathSegment else PathSegment(str(value)))
+    return tuple(children)
+
+
+def _parse_safe_raw_segment(
+    raw_segment: str, *, percent_decoding: str
+) -> PathSegment | TreePathSegment:
+    decoded = _decode_path(raw_segment, percent_decoding=percent_decoding, strict=True)
+    if "/" not in decoded:
+        return PathSegment(decoded)
+    return TreePathSegment(tuple(PathSegment(part) for part in decoded.split("/")))
 
 
 def _decode_path(path: str, *, percent_decoding: str, strict: bool) -> str:
@@ -607,7 +766,7 @@ def _reject_malformed_percent(path: str) -> None:
 def _capture_names(expressions: Iterable[Expression]) -> tuple[str, ...]:
     names: list[str] = []
     for expression in expressions:
-        if isinstance(expression, CaptureSubtree):
+        if isinstance(expression, (CaptureSubtree, CaptureTreeSegment)):
             names.append(expression.name)
         elif isinstance(expression, SequenceExpression):
             names.extend(_capture_names(expression.parts))
@@ -634,6 +793,10 @@ def _coerce_expression(value: object, *, mode: str) -> Expression:
         if value.mode != mode:
             raise TypeError("cannot mix safe and unsafe path expressions")
         return value
+    if isinstance(value, TreePathSegment):
+        if mode != _SAFE:
+            raise TypeError("unsafe expressions require UnsafePathSegment literals")
+        return tree_segment(value)
     if isinstance(value, (str, PathSegment, UnsafePathSegment)):
         return _segment((value,), mode=mode)
     if isinstance(value, Iterable):
@@ -651,8 +814,14 @@ def _coerce_path(path: object, *, mode: str) -> tuple[Segment, ...]:
     segment_type = _segment_type(mode)
     if type(path) is segment_type:
         return (path,)
+    if mode == _SAFE and type(path) is TreePathSegment:
+        return (path,)
     if isinstance(path, Iterable):
         segments = tuple(path)
+        if mode == _SAFE and all(
+            type(segment_) in {PathSegment, TreePathSegment} for segment_ in segments
+        ):
+            return segments
         if all(type(segment_) is segment_type for segment_ in segments):
             return segments
         name = segment_type.__name__
@@ -663,16 +832,39 @@ def _coerce_path(path: object, *, mode: str) -> tuple[Segment, ...]:
 def _coerce_any_path(path: object) -> tuple[Segment, ...]:
     if isinstance(path, str):
         return unsafe_parse_path(path)
-    if type(path) in {PathSegment, UnsafePathSegment}:
+    if type(path) in {PathSegment, TreePathSegment, UnsafePathSegment}:
         return (path,)
     if isinstance(path, Iterable):
         segments = tuple(path)
-        if all(type(segment_) in {PathSegment, UnsafePathSegment} for segment_ in segments):
+        if all(
+            type(segment_) in {PathSegment, TreePathSegment, UnsafePathSegment}
+            for segment_ in segments
+        ):
             return segments
     raise TypeError("path must contain PathSegment or UnsafePathSegment values")
 
 
+def _expression_for_segment(segment_: Segment) -> Expression:
+    if type(segment_) is PathSegment:
+        return segment(segment_)
+    if type(segment_) is TreePathSegment:
+        return tree_segment(segment_)
+    if type(segment_) is UnsafePathSegment:
+        return unsafe_segment(segment_)
+    raise TypeError(f"unknown path segment {segment_!r}")
+
+
+def _normalize_segment(segment_: Segment) -> PathSegment | TreePathSegment:
+    if type(segment_) is PathSegment:
+        return segment_
+    if type(segment_) is TreePathSegment:
+        return segment_
+    return PathSegment(segment_.value)
+
+
 def _coerce_literal_value(value: object, *, mode: str) -> str:
+    if isinstance(value, TreePathSegment):
+        raise TypeError("tree path literals require tree_segment()")
     if mode == _SAFE and isinstance(value, UnsafePathSegment):
         raise TypeError("safe expressions require PathSegment literals")
     if mode == _UNSAFE and isinstance(value, PathSegment):
@@ -681,7 +873,7 @@ def _coerce_literal_value(value: object, *, mode: str) -> str:
 
 
 def _segment_value(value: object) -> str:
-    if isinstance(value, (PathSegment, UnsafePathSegment)):
+    if isinstance(value, (PathSegment, TreePathSegment, UnsafePathSegment)):
         return value.value
     return str(value)
 
@@ -704,6 +896,7 @@ def _segment_type(mode: str) -> type[Segment]:
 def _is_safe_segment_value(value: str) -> bool:
     return (
         value != ""
+        and "/" not in value
         and "%" not in value
         and value not in {".", ".."}
         and not _has_control_character(value)
@@ -723,6 +916,7 @@ __all__ = [
     "AnySegment",
     "Capture",
     "CaptureSubtree",
+    "CaptureTreeSegment",
     "Choice",
     "Expression",
     "Literal",
@@ -732,10 +926,13 @@ __all__ = [
     "PathSegment",
     "SequenceExpression",
     "Subtree",
+    "TreeLiteral",
+    "TreePathSegment",
     "UnsafePathSegment",
     "any_segment",
     "assert_false",
     "assert_true",
+    "capture_tree_segment",
     "capture_subtree",
     "explore",
     "match",
@@ -746,6 +943,7 @@ __all__ = [
     "subtree",
     "tree",
     "tree_expression",
+    "tree_segment",
     "unsafe_any_segment",
     "unsafe_parse_path",
     "unsafe_segment",

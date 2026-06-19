@@ -5,8 +5,10 @@ from matcher import (
     MatchResult,
     PathPolicyError,
     PathSegment,
+    TreePathSegment,
     UnsafePathSegment,
     any_segment,
+    capture_tree_segment,
     capture_subtree,
     explore,
     match,
@@ -17,6 +19,7 @@ from matcher import (
     subtree,
     tree,
     tree_expression,
+    tree_segment,
     unsafe_any_segment,
     unsafe_parse_path,
     unsafe_segment,
@@ -33,13 +36,39 @@ class MatcherTests(unittest.TestCase):
     def test_path_segment_is_always_safe(self):
         self.assertEqual(PathSegment("files").value, "files")
 
-        for value in ("private%2Fpasswords.txt", ".", "..", "bad\x00name", ""):
+        for value in (
+            "private%2Fpasswords.txt",
+            "private/passwords.txt",
+            ".",
+            "..",
+            "bad\x00name",
+            "",
+        ):
             with self.subTest(value=value):
                 with self.assertRaises(PathPolicyError):
                     PathSegment(value)
 
+    def test_tree_path_segment_contains_safe_children(self):
+        segment_ = TreePathSegment((PathSegment("mygroup"), PathSegment("myproject")))
+
+        self.assertEqual(segment_.value, "mygroup/myproject")
+        self.assertEqual(segment_.encoded, "mygroup%2Fmyproject")
+
+        with self.assertRaises(PathPolicyError):
+            TreePathSegment(())
+
+        with self.assertRaises(TypeError):
+            TreePathSegment((UnsafePathSegment(".."),))
+
     def test_unsafe_path_segment_accepts_unsafe_values(self):
-        for value in ("private%2Fpasswords.txt", ".", "..", "bad\x00name", ""):
+        for value in (
+            "private%2Fpasswords.txt",
+            "private/passwords.txt",
+            ".",
+            "..",
+            "bad\x00name",
+            "",
+        ):
             with self.subTest(value=value):
                 self.assertEqual(UnsafePathSegment(value).value, value)
 
@@ -56,10 +85,13 @@ class MatcherTests(unittest.TestCase):
             (UnsafePathSegment("files"), UnsafePathSegment("private%2Fpasswords.txt")),
         )
 
-    def test_parse_path_can_decode_all_percent_encodings_to_safe_segments(self):
+    def test_parse_path_can_decode_all_percent_encodings_to_tree_segments(self):
         self.assertEqual(
             parse_path("files/private%252Fpasswords.txt", percent_decoding="all"),
-            (PathSegment("files"), PathSegment("private"), PathSegment("passwords.txt")),
+            (
+                PathSegment("files"),
+                TreePathSegment((PathSegment("private"), PathSegment("passwords.txt"))),
+            ),
         )
 
     def test_parse_path_decode_all_is_strict(self):
@@ -98,8 +130,14 @@ class MatcherTests(unittest.TestCase):
         expr = tree(segment("files"), segment("private"), segment("passwords.txt"))
 
         self.assertTrue(match_path(expr, parse_path("files/private/passwords.txt")))
-        self.assertTrue(
+        self.assertFalse(
             match_path(expr, parse_path("files/private%2Fpasswords.txt", percent_decoding="all"))
+        )
+        self.assertTrue(
+            match_path(
+                tree(segment("files"), tree_segment("private", "passwords.txt")),
+                parse_path("files/private%2Fpasswords.txt", percent_decoding="all"),
+            )
         )
 
         with self.assertRaises(PathPolicyError):
@@ -114,12 +152,12 @@ class MatcherTests(unittest.TestCase):
         result = match(expr, parse_path("files/private/other.txt"))
         self.assertEqual(result, MatchResult(False, {}))
 
-    def test_capture_subtree_reencodes_gitlab_project_id(self):
+    def test_capture_tree_segment_reencodes_gitlab_project_id(self):
         expr = tree(
             segment("api"),
             segment("v4"),
             segment("projects"),
-            capture_subtree("project_id"),
+            capture_tree_segment("project_id"),
         )
         path = parse_path("/api/v4/projects/mygroup%2Fmyproject", percent_decoding="all")
 
@@ -127,19 +165,39 @@ class MatcherTests(unittest.TestCase):
 
         self.assertTrue(result.matched)
         self.assertEqual(
+            path,
+            (
+                PathSegment("api"),
+                PathSegment("v4"),
+                PathSegment("projects"),
+                TreePathSegment((PathSegment("mygroup"), PathSegment("myproject"))),
+            ),
+        )
+        self.assertEqual(
             result.captures["project_id"],
             Capture((PathSegment("mygroup"), PathSegment("myproject"))),
         )
         self.assertEqual(result.captures["project_id"].value, "mygroup/myproject")
         self.assertEqual(result.captures["project_id"].encoded, "mygroup%2Fmyproject")
         self.assertTrue(match_path(expr, path))
+        self.assertFalse(
+            match_path(
+                tree(
+                    segment("api"),
+                    segment("v4"),
+                    segment("projects"),
+                    capture_subtree("project_id"),
+                ),
+                path,
+            )
+        )
 
-    def test_capture_subtree_uses_safe_parse_rejections(self):
+    def test_capture_tree_segment_uses_safe_parse_rejections(self):
         expr = tree(
             segment("api"),
             segment("v4"),
             segment("projects"),
-            capture_subtree("project_id"),
+            capture_tree_segment("project_id"),
         )
 
         for path in (
@@ -161,17 +219,76 @@ class MatcherTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             capture_subtree("path") | capture_subtree("path")
 
+        with self.assertRaises(ValueError):
+            tree(capture_tree_segment("path"), capture_subtree("path"))
+
+        with self.assertRaises(ValueError):
+            capture_tree_segment("path") | capture_tree_segment("path")
+
         with self.assertRaises(TypeError):
             subtree() - capture_subtree("path")
 
         with self.assertRaises(ValueError):
             capture_subtree("")
 
+        with self.assertRaises(ValueError):
+            capture_tree_segment("")
+
     def test_capture_subtree_rejects_unsafe_paths(self):
         expr = tree(segment("files"), capture_subtree("rest"))
 
         with self.assertRaises(TypeError):
             match(expr, unsafe_parse_path("files/private"))
+
+    def test_capture_tree_segment_rejects_plain_and_unsafe_segments(self):
+        expr = tree(segment("files"), capture_tree_segment("rest"))
+
+        self.assertFalse(match_path(expr, parse_path("files/private")))
+        with self.assertRaises(TypeError):
+            match(expr, unsafe_parse_path("files/private%2Fproject"))
+
+    def test_tree_segment_preserves_encoded_slash_boundary(self):
+        path = parse_path("/a/b/c%2Fd/e", percent_decoding="all")
+
+        self.assertEqual(
+            path,
+            (
+                PathSegment("a"),
+                PathSegment("b"),
+                TreePathSegment((PathSegment("c"), PathSegment("d"))),
+                PathSegment("e"),
+            ),
+        )
+        self.assertTrue(
+            match_path(
+                tree(segment("a"), segment("b"), tree_segment("c", "d"), segment("e")),
+                path,
+            )
+        )
+        self.assertFalse(
+            match_path(
+                tree(segment("a"), segment("b"), segment("c"), segment("d"), segment("e")),
+                path,
+            )
+        )
+
+    def test_tree_segment_avoids_plain_path_ambiguity(self):
+        tree_expr = tree(segment("a"), segment("b"), capture_tree_segment("name"), segment("e"))
+
+        tree_path = parse_path("/a/b/c%2Fd/e", percent_decoding="all")
+        plain_path = parse_path("/a/b/c/d/e", percent_decoding="all")
+        joined_path = parse_path("/a/b/cd/e", percent_decoding="all")
+
+        self.assertTrue(match_path(tree_expr, tree_path))
+        self.assertFalse(match_path(tree_expr, plain_path))
+        self.assertFalse(match_path(tree_expr, joined_path))
+        self.assertEqual(match(tree_expr, tree_path).captures["name"].value, "c/d")
+
+    def test_subtree_does_not_flatten_tree_segments(self):
+        expr = tree(segment("a"), subtree(), segment("e"))
+        path = parse_path("/a/b/c%2Fd/e", percent_decoding="all")
+
+        self.assertFalse(match_path(expr, path))
 
     def test_capture_encoding_escapes_path_segment_reserved_chars(self):
         capture = Capture((PathSegment("my group"), PathSegment("project+one")))
@@ -262,6 +379,9 @@ class MatcherTests(unittest.TestCase):
 
     def test_tree_expression_from_parsed_path(self):
         path = parse_path("files/private/passwords.txt")
+        self.assertTrue(match_path(tree_expression(path), path))
+
+        path = parse_path("files/private%2Fpasswords.txt", percent_decoding="all")
         self.assertTrue(match_path(tree_expression(path), path))
 
         with self.assertRaises(TypeError):
